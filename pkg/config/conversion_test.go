@@ -1247,3 +1247,126 @@ func TestTrimPathPrefix(t *testing.T) {
 		})
 	}
 }
+
+func TestRegisterFieldRenameConversions(t *testing.T) {
+	type args struct {
+		fieldRenameData []byte
+		setupResource   func() *Resource
+	}
+	type want struct {
+		conversionCount  int
+		excludePathCount int
+		err              bool
+	}
+
+	cases := map[string]struct {
+		reason string
+		args   args
+		want   want
+	}{
+		"ValidRename": {
+			reason: "A single renamed field should register 2 bidirectional conversions and 2 exclude paths",
+			args: args{
+				fieldRenameData: []byte(`
+- sourceVersion: v1beta1
+  targetVersion: v1beta2
+  data:
+    TestResource:
+      spec.forProvider.oldName: spec.forProvider.newName
+`),
+				setupResource: func() *Resource {
+					r := newTestResource("TestResource")
+					r.Version = "v1beta2"
+					r.PreviousVersions = []string{"v1beta1"}
+					return r
+				},
+			},
+			want: want{
+				conversionCount:  2,
+				excludePathCount: 2,
+				err:              false,
+			},
+		},
+		"UnconfiguredResource": {
+			reason: "A resource referenced in the field renames but not configured should error",
+			args: args{
+				fieldRenameData: []byte(`
+- sourceVersion: v1beta1
+  targetVersion: v1beta2
+  data:
+    MissingResource:
+      spec.forProvider.oldName: spec.forProvider.newName
+`),
+				setupResource: func() *Resource {
+					return newTestResource("TestResource")
+				},
+			},
+			want: want{
+				err: true,
+			},
+		},
+		"MismatchedVersions": {
+			reason: "A resource whose API versions do not match the field renames should error",
+			args: args{
+				fieldRenameData: []byte(`
+- sourceVersion: v1beta1
+  targetVersion: v1beta2
+  data:
+    TestResource:
+      spec.forProvider.oldName: spec.forProvider.newName
+`),
+				setupResource: func() *Resource {
+					r := newTestResource("TestResource")
+					r.Version = "v1beta3"
+					r.PreviousVersions = []string{"v1beta1"}
+					return r
+				},
+			},
+			want: want{
+				err: true,
+			},
+		},
+		"InvalidData": {
+			reason: "Malformed field rename data should error",
+			args: args{
+				fieldRenameData: []byte(`not: [valid`),
+				setupResource: func() *Resource {
+					return newTestResource("TestResource")
+				},
+			},
+			want: want{
+				err: true,
+			},
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			r := tc.args.setupResource()
+			pc := &Provider{
+				Resources: map[string]*Resource{
+					r.Name: r,
+				},
+			}
+
+			err := RegisterFieldRenameConversions(pc, tc.args.fieldRenameData)
+
+			if tc.want.err {
+				if err == nil {
+					t.Errorf("\n%s\nRegisterFieldRenameConversions(...): expected an error, got none", tc.reason)
+				}
+				return
+			}
+			if err != nil {
+				t.Errorf("\n%s\nRegisterFieldRenameConversions(...): unexpected error: %v", tc.reason, err)
+				return
+			}
+			if diff := cmp.Diff(tc.want.conversionCount, len(r.Conversions)); diff != "" {
+				t.Errorf("\n%s\nRegisterFieldRenameConversions(...): -want, +got conversion count:\n%s", tc.reason, diff)
+			}
+			if diff := cmp.Diff(tc.want.excludePathCount, len(r.AutoConversionRegistrationOptions.AutoRegisterExcludePaths)); diff != "" {
+				t.Errorf("\n%s\nRegisterFieldRenameConversions(...): -want, +got exclude path count:\n%s", tc.reason, diff)
+			}
+		})
+	}
+}

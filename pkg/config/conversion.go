@@ -7,11 +7,13 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/crossplane/crossplane-runtime/v2/pkg/errors"
 	schemav2 "github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/upbound/uptest/pkg/crdschema"
+	"sigs.k8s.io/yaml"
 
 	"github.com/crossplane/upjet/v2/pkg/config/conversion"
 )
@@ -250,4 +252,64 @@ func isExcludedPath(path string, excludePaths []string) bool {
 		}
 	}
 	return false
+}
+
+// FieldRenames lists, per resource, the fields that have another
+// name in the TargetVersion than in the SourceVersion. Both the keys and the
+// values of a resource's map are CRD field paths, e.g.
+// "spec.forProvider.subnets" renamed to "spec.forProvider.subnetIDs".
+//
+// A provider typically keeps the marshaled (YAML or JSON) representation of
+// a list of FieldRenames alongside its configuration, generated or
+// hand-maintained, and passes it to RegisterFieldRenameConversions.
+type FieldRenames struct {
+	// SourceVersion is the API version in which the fields are known by
+	// their old names, i.e., the keys of Data.
+	SourceVersion string `json:"sourceVersion"`
+	// TargetVersion is the API version in which the fields are known by
+	// their new names, i.e., the values of Data.
+	TargetVersion string `json:"targetVersion"`
+	// Data maps a Terraform resource name to the field renames for that
+	// resource, as a map from the field's SourceVersion name to its
+	// TargetVersion name.
+	Data map[string]map[string]string `json:"data"`
+}
+
+// RegisterFieldRenameConversions registers a bidirectional conversion.Conversion
+// for each renamed field described by fieldRenameData, which must be the
+// YAML or JSON encoding of a []FieldRenames.
+//
+// For every resource and every renamed field, this also appends both the
+// source and the target field names to
+// AutoConversionRegistrationOptions.AutoRegisterExcludePaths, so that a
+// subsequent call to RegisterAutoConversions does not additionally register
+// a field-addition/field-deletion conversion for the same field (crddiff
+// reports a renamed field as a removed field and an added one).
+//
+// RegisterFieldRenameConversions must be called after pc.ConfigureResources,
+// which assigns the resources' API versions, and before RegisterAutoConversions,
+// so that the exclusions above take effect.
+func RegisterFieldRenameConversions(pc *Provider, fieldRenameData []byte) error {
+	var renames []FieldRenames
+	if err := yaml.Unmarshal(fieldRenameData, &renames); err != nil {
+		return errors.Wrap(err, "cannot parse the field renames")
+	}
+	for _, fr := range renames {
+		for name, fields := range fr.Data {
+			r, ok := pc.Resources[name]
+			if !ok {
+				return errors.Errorf("resource %q in the field renames is not configured", name)
+			}
+			if r.Version != fr.TargetVersion || !slices.Contains(r.PreviousVersions, fr.SourceVersion) {
+				return errors.Errorf("resource %q in the field renames has no API versions %s and %s", name, fr.SourceVersion, fr.TargetVersion)
+			}
+			for source, target := range fields {
+				r.Conversions = append(r.Conversions,
+					conversion.NewFieldRenameConversion(fr.SourceVersion, source, fr.TargetVersion, target),
+					conversion.NewFieldRenameConversion(fr.TargetVersion, target, fr.SourceVersion, source))
+				r.AutoConversionRegistrationOptions.AutoRegisterExcludePaths = append(r.AutoConversionRegistrationOptions.AutoRegisterExcludePaths, source, target)
+			}
+		}
+	}
+	return nil
 }
